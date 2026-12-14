@@ -15,6 +15,11 @@ How orphans are identified -- two independent gates, both must agree:
 Files owned by a protected package are also excluded explicitly (`spared` counter), so
 an install done with `packageImportMethod=copy` is still safe.
 
+A package directory only counts as installed when the project's `pnpm-lock.yaml` still
+lists it. A partial uninstall can leave a `package.json` behind after the lockfile entry
+is gone; trusting that ghost happily shielded store content that nothing referenced.
+Projects without a usable lockfile keep the old trust-every-package-directory behaviour.
+
 An index row is dropped if ANY of its files is being deleted, so pnpm re-fetches a
 package instead of trying to link a half-missing one. `-exec` side-effect caches are
 never hard-linked (that is normal, not a sign of being unused), so they are deleted only
@@ -38,6 +43,9 @@ import sys
 import time
 
 HEX128 = re.compile(rb"[0-9a-f]{128}")
+# Registry versions are semver-shaped. Git/tarball specs carry a URL or a git spec in
+# place of the version that node_modules reports, so those are matched by package name.
+REGISTRY_VERSION = re.compile(r"^\d+\.\d+\.\d+")
 DEFAULT_MIN_PROTECTED = 50
 KEEP_BACKUPS = 3
 
@@ -125,23 +133,147 @@ def default_projects() -> list[str]:
     return out
 
 
-def protected_labels(projects: list[str]) -> set[str]:
+def split_package_key(key: str) -> tuple[str, str] | None:
+    """Split a lockfile key like `@scope/name@1.2.3` or `name@git+https://...`."""
+    start = 1 if key.startswith("@") else 0
+    at = key.find("@", start)
+    if at <= 0 or at == len(key) - 1:
+        return None
+    return key[:at], key[at + 1:]
+
+
+def lockfile_labels(project: str) -> tuple[set[str], set[str]] | None:
+    """Read package identities from `<project>/pnpm-lock.yaml`.
+
+    The keys under `packages:` and `snapshots:` are the project's resolved dependency
+    graph. Registry packages produce exact `name@version` labels (peer suffixes are
+    stripped); git/tarball keys store a spec instead of the package.json version, so
+    their names are returned separately and matched by name. Returns None when there is
+    no usable lockfile, letting the caller fall back to trusting every node_modules
+    package directory.
+    """
+    path = os.path.join(project, "pnpm-lock.yaml")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+
     labels: set[str] = set()
-    for project in projects:
-        root = os.path.join(project, "node_modules")
-        if not os.path.isdir(root):
+    names: set[str] = set()
+    section = ""
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
-        for base, _dirs, files in os.walk(root):
-            if "package.json" not in files or os.path.basename(base) == "node_modules":
-                continue
-            try:
-                with open(os.path.join(base, "package.json"), encoding="utf-8") as fh:
-                    m = json.load(fh)
-            except Exception:
-                continue
-            if m.get("name") and m.get("version"):
-                labels.add(f"{m['name']}@{m['version']}")
-    return labels
+        if not line[0].isspace():
+            section = line.split(":", 1)[0].strip()
+            continue
+        if section not in ("packages", "snapshots"):
+            continue
+        # Package keys are the only two-space-indented mapping lines in these sections;
+        # fields such as `resolution:` are nested deeper.
+        if not line.startswith("  ") or line.startswith("   "):
+            continue
+        key = line.strip()
+        if not key.endswith(":"):
+            continue
+        key = key[:-1].strip()
+        if len(key) >= 2 and key[0] == key[-1] and key[0] in "'\"":
+            key = yaml_scalar(key)
+        key = key.split("(", 1)[0]  # drop a `(react@18.3.1)` peer suffix
+        parsed = split_package_key(key)
+        if parsed is None:
+            continue
+        name, spec = parsed
+        labels.add(f"{name}@{spec}")
+        if not REGISTRY_VERSION.match(spec):
+            names.add(name)
+    if not labels:
+        return None
+    return labels, names
+
+
+def is_link_dir(path: str) -> bool:
+    """True for a symlink or Windows junction (os.walk follows junctions otherwise)."""
+    try:
+        if os.path.islink(path):
+            return True
+        if os.name == "nt":
+            st = os.lstat(path)
+            return bool(getattr(st, "st_file_attributes", 0) & 0x400)  # reparse point
+    except OSError:
+        pass
+    return False
+
+
+def _add_package_label(base: str, files: list[str], labels: set[str]) -> None:
+    if "package.json" not in files or os.path.basename(base) == "node_modules":
+        return
+    try:
+        with open(os.path.join(base, "package.json"), encoding="utf-8") as fh:
+            m = json.load(fh)
+    except Exception:
+        return
+    if m.get("name") and m.get("version"):
+        labels.add(f"{m['name']}@{m['version']}")
+
+
+def node_module_labels(project: str) -> tuple[set[str], set[str]]:
+    """Return (managed, external) `name@version` labels under this node_modules.
+
+    `managed` packages are reached without crossing a link/junction and get checked
+    against the lockfile. `external` packages live behind a symlink/junction (DSH puts
+    the host install there, e.g. node_modules/@deepseek-ai/dsh) and are trusted as-is:
+    they are not part of this project's lockfile, so they must never be called stale.
+    """
+    root = os.path.join(project, "node_modules")
+    managed: set[str] = set()
+    external: set[str] = set()
+    links: list[str] = []
+    if not os.path.isdir(root):
+        return managed, external
+    for base, dirs, files in os.walk(root):
+        for name in list(dirs):
+            path = os.path.join(base, name)
+            if is_link_dir(path):
+                links.append(path)
+                dirs.remove(name)
+        _add_package_label(base, files, managed)
+    for link in links:
+        for base, dirs, files in os.walk(link):
+            _add_package_label(base, files, external)
+    return managed, external
+
+
+def protected_labels(projects: list[str]) -> tuple[set[str], list[str]]:
+    """Return (protected labels, stale node_modules entries).
+
+    A package directory under node_modules is only trusted when its project's lockfile
+    still lists it. A ghost left by a partial uninstall used to protect its whole
+    index row even though nothing references it any more. Projects without a usable
+    lockfile keep the old trust-everything behaviour.
+    """
+    labels: set[str] = set()
+    stale: list[str] = []
+    for project in projects:
+        managed, external = node_module_labels(project)
+        labels |= external
+        if not managed:
+            continue
+        declared = lockfile_labels(project)
+        if declared is None:
+            labels |= managed
+            continue
+        exact, by_name = declared
+        for label in managed:
+            name = label.rsplit("@", 1)[0]
+            if label in exact or name in by_name:
+                labels.add(label)
+            else:
+                stale.append(f"{label} ({os.path.basename(project)})")
+    return labels, stale
 
 
 def cas_digest(path: str, files_root: str) -> str | None:
@@ -187,8 +319,12 @@ def main() -> int:
         log(f"REFUSED: {store} does not look like a pnpm store (files/ + index.db)", handle)
         return 3
 
-    labels = protected_labels(projects)
+    labels, stale = protected_labels(projects)
     log(f"protected packages: {len(labels)}", handle)
+    if stale:
+        shown = ", ".join(stale[:20])
+        more = "" if len(stale) <= 20 else f" (+{len(stale) - 20} more)"
+        log(f"stale node_modules packages not in pnpm-lock.yaml (not protected): {shown}{more}", handle)
     if len(labels) < args.min_protected:
         log(f"REFUSED: only {len(labels)} protected packages (< --min-protected {args.min_protected}); "
             f"project node_modules looks missing or unreadable", handle)
@@ -261,6 +397,7 @@ def main() -> int:
 
     plan = {
         "store": store, "mode": mode, "protectedPackages": len(labels),
+        "staleNodeModules": len(stale),
         "deleteFiles": len(delete), "deleteBytes": freed,
         "deleteExecs": len(exec_delete), "deleteExecBytes": exec_freed,
         "dropRows": len(drop_rows), "keepRows": kept_rows, "mixedRows": mixed_rows,

@@ -32,3 +32,6 @@ jobs:
 
       - name: Store detection test
         run: node test/store-detect.mjs
+
+      - name: Lockfile protection test
+        run: node test/lockfile-protection.mjs

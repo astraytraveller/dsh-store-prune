@@ -36,6 +36,16 @@ On top of that, every run is guarded by:
 6. if any file of an index row is deleted, the **whole row** is dropped — no rows pointing at missing files;
 7. dry-run by default: only `--execute` deletes.
 
+### Stale `node_modules` directories
+
+A package directory only counts as installed when its project's `pnpm-lock.yaml` still lists it. A partial uninstall (for example, files locked by a running plugin) can remove the manifest and lockfile entry while leaving the package directory and its `package.json` behind; trusting that ghost used to protect its whole index row and spare store content that nothing referenced. Such packages are now reported, for example:
+
+```
+stale node_modules packages not in pnpm-lock.yaml (not protected): dsh-pet@0.4.7 (web)
+```
+
+and no longer protect store files. Packages behind a symlink or junction (DSH links the host install into the profile) are still trusted, and a project without a usable `pnpm-lock.yaml` keeps the old trust-every-directory behaviour. The sweep still only deletes **store** content: remove the stale `node_modules` directory (or reinstall the profile) to release files that remain hardlinked there.
+
 ## Install
 
 ### As a DSH profile plugin (recommended)
@@ -44,7 +54,7 @@ On top of that, every run is guarded by:
 dsh plugin --profile web add github:astraytraveller/dsh-store-prune
 
 # pin a tag or commit if you prefer
-dsh plugin --profile web add github:astraytraveller/dsh-store-prune#v1.1.1
+dsh plugin --profile web add github:astraytraveller/dsh-store-prune#v1.1.2
 
 # uninstall
 dsh plugin --profile web remove dsh-store-prune
@@ -106,6 +116,8 @@ store: 16390 files / 721.6 MB; unlinked CAS files: 0; -exec caches: 41
 planned: 0 CAS files / 0.0 MB, 0 -exec caches / 0.0 MB, 0 index rows -> total 0.0 MB
 ```
 
+When a ghost directory is found, the run also logs a `stale node_modules packages not in pnpm-lock.yaml (not protected): ...` line and the summary JSON has a non-zero `staleNodeModules` count.
+
 ## Engine CLI
 
 ```
@@ -132,11 +144,12 @@ Deleting store files can never break a profile by itself: a profile's `node_modu
 2. If DSH is **force-killed**, the watcher may survive as an orphan process. It keeps doing the same harmless work; on the next start a second watcher appears and the engine's `BEGIN IMMEDIATE` lock makes the later one refuse (exit 3). No corruption.
 3. Nothing is cleaned while no watcher is running — but an install that lands in that window is not lost either: its manifest change is still visible to the next watcher through `watch-state.json`. By design the sweep happens while a profile runs, since that is when installs happen.
 4. pnpm's `-exec` build caches are only deleted once **all** index rows referencing them are dropped.
+5. The sweep never deletes `node_modules` itself. A ghost directory whose lockfile entry is gone is reported but left in place; delete it (or reinstall the profile) to release the files still hardlinked there. Projects without a usable `pnpm-lock.yaml` fall back to trusting every node_modules package directory.
 
 ## Tests
 
 ```powershell
-npm test          # test/smoke.mjs + test/watcher-state.mjs + test/store-detect.mjs
+npm test          # test/smoke.mjs + test/watcher-state.mjs + test/store-detect.mjs + test/lockfile-protection.mjs
 ```
 
 `test/smoke.mjs` builds a temporary `scripts/` directory with stub Python files, loads the plugin with a fake `ctx`, and asserts that the child process is spawned with the expected arguments, that `plugin.log` records it, and that the disposer kills it.
@@ -145,11 +158,15 @@ npm test          # test/smoke.mjs + test/watcher-state.mjs + test/store-detect.
 
 `test/store-detect.mjs` imports the engine by path and asks it where the store is, against fixture `node_modules\.modules.yaml` files under a temporary directory: pnpm's real quoted/indented spelling, the same file with CRLF line endings, a `virtualStoreDir`-only file, a bare top-level `storeDir:`, and a project with no `.modules.yaml` at all. It never touches a real store and needs no pnpm process. Point `DSH_STORE_PRUNE_ENGINE` at another engine copy to run the same checks against it — they fail against the 1.1.0 detector and pass against this one.
 
-All three tests skip (exit 0) when no Python interpreter is available. The watcher test wants no pnpm process running: the watcher deliberately re-arms instead of pruning while pnpm is alive.
+`test/lockfile-protection.mjs` builds a temporary pnpm store, projects and SQLite index, then runs the real engine against fixtures that cover lockfile-backed packages (including scoped names, peer suffixes, and git/tarball specs), a ghost package directory absent from `pnpm-lock.yaml`, an old version the lockfile no longer lists, a package behind a symlink/junction, and the no-lockfile / unusable-lockfile fallbacks. It pins the 1.1.2 behaviour: ghosts are reported and stop protecting store files, while external links and fallback projects stay protected. No real pnpm store is touched.
+
+All four tests skip (exit 0) when no Python interpreter is available. The watcher test wants no pnpm process running: the watcher deliberately re-arms instead of pruning while pnpm is alive.
 
 Honest status: the plugin layer and the watcher's trigger state are covered by the tests above, and the engine is verified by dry-runs plus controlled `--execute` runs on the author's machine (on 2026-10-02 a single sweep removed 288 CAS files / 2.0 MB out of a 722 MB store). The one chain that stayed unobserved in production was **install → quiet → sweep across a profile restart** — and that is precisely what 1.1.0 fixes: on 2026-10-02 a `dsh plugin add` landed 53 s before the profile restart, the replacement watcher re-baselined the manifests, and the leftovers (42 CAS files / 399 KB plus one `-exec` cache / 1.5 KB) sat there until a manual sweep. `test/watcher-state.mjs` now fails against the 1.0.0 watcher and passes against this one.
 
 1.1.1 fixes a quieter one, found by reading a profile's `node_modules\.modules.yaml` by hand instead of trusting it: the detection regex only matched a bare top-level `storeDir:`, while pnpm writes the key quoted and indented — `  "storeDir": "C:\\Users\\you\\AppData\\Local\\pnpm\\store\\v11",`. Detection therefore never fired, and every run silently fell through to the drive default. On the author's machine that default happens to be the right store, which is exactly why nothing looked wrong; a profile installed from a store on another drive (or with `--store`) would have swept the wrong directory. `test/store-detect.mjs` fails against the 1.1.0 engine and passes against this one.
+
+1.1.2 fixes the quiet variant of the same trust problem: a partial uninstall can leave a package directory (with its `package.json`) in `node_modules` after the manifest and lockfile entry are gone, and the old protection gate treated that ghost as installed. On 2026-12-14 three such combinations left 539 unlinked CAS files / 110 MB protected while the profile had already uninstalled the packages. The engine now cross-checks `node_modules` packages against the project's `pnpm-lock.yaml` (peer suffixes stripped, git/tarball entries matched by name, symlinks/junctions such as DSH's host link trusted as external) and logs/labels what it finds stale. `test/lockfile-protection.mjs` fails against the 1.1.1 engine and passes against this one.
 
 ## License
 
